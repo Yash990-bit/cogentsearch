@@ -35,6 +35,7 @@ class IndexedDocument(BaseModel):
         description="Coordinates of the visual or tabular asset on the page, if applicable"
     )
     source_file: str = Field(..., description="Filename or relative path of the source document")
+    tenant_id: str = Field(default="default", description="Multi-user tenant isolation identifier")
     headers_hierarchy: List[str] = Field(default_factory=list, description="Section heading hierarchy")
     metadata: Dict[str, Any] = Field(default_factory=dict, description="Custom metadata for filtering/reranking")
 
@@ -50,6 +51,7 @@ class SearchResultChunk(BaseModel):
     page_number: int
     bounding_box: Optional[BoundingBox] = None
     source_file: str
+    tenant_id: str = Field(default="default")
     headers_hierarchy: List[str] = Field(default_factory=list)
     score: Optional[float] = Field(default=None, description="Unified final score (e.g. cross_encoder or RRF score)")
     dense_score: Optional[float] = None

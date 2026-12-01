@@ -144,6 +144,7 @@ class BM25Retriever:
         top_k: int = 20,
         filter_modality: Optional[str] = None,
         filter_source: Optional[str] = None,
+        filter_tenant: Optional[str] = None,
     ) -> List[SearchResultChunk]:
         """Queries BM25 index and returns ranked list of SearchResultChunk objects."""
         if not self.documents:
@@ -173,6 +174,10 @@ class BM25Retriever:
                 continue
             if filter_source and doc.source_file != filter_source:
                 continue
+            if filter_tenant:
+                doc_tenant = getattr(doc, "tenant_id", None) or doc.metadata.get("tenant_id", "default")
+                if doc_tenant != filter_tenant:
+                    continue
 
             scored_pairs.append((doc, float(score)))
 
@@ -189,6 +194,7 @@ class BM25Retriever:
                     page_number=doc.page_number,
                     bounding_box=doc.bounding_box,
                     source_file=doc.source_file,
+                    tenant_id=getattr(doc, "tenant_id", "default"),
                     headers_hierarchy=doc.headers_hierarchy,
                     bm25_score=round(score, 4),
                     rank=rank + 1,

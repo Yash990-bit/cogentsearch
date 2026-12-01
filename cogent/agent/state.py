@@ -10,7 +10,7 @@ from pydantic import BaseModel, Field
 from cogent.schemas.indexing import SearchResultChunk
 
 
-class AgentState(TypedDict):
+class AgentState(TypedDict, total=False):
     """Runtime state dictionary passed between LangGraph nodes."""
 
     # User input query
@@ -42,6 +42,12 @@ class AgentState(TypedDict):
 
     # Audit execution trace of graph node traversal
     trace: List[str]
+
+    # Multi-user tenant isolation & security/observability payloads
+    tenant_id: Optional[str]
+    security_events: List[str]
+    claim_verification: Dict[str, Any]
+    stage_telemetry: List[Dict[str, Any]]
 
 
 class GradeResult(BaseModel):

@@ -10,6 +10,7 @@ Implements:
 
 from __future__ import annotations
 import re
+import time
 from pathlib import Path
 from typing import Dict, Any, List, Optional
 from loguru import logger
@@ -26,6 +27,17 @@ from cogent.agent.state import (
     GeneratorStructuredOutput,
 )
 from cogent.agent.compressor import ContextCompressor
+from cogent.agent.claim_verifier import ClaimVerifier
+from cogent.security.guardrails import (
+    ToolPermissionPolicy,
+    scan_prompt_injection,
+    sanitize_untrusted_context,
+)
+from cogent.observability.tracker import (
+    estimate_tokens,
+    estimate_cost_usd,
+    extract_token_usage,
+)
 from cogent.agent.prompts import (
     REWRITER_SYSTEM_PROMPT,
     GRADER_SYSTEM_PROMPT,
@@ -140,40 +152,76 @@ class AgentNodes:
         """
         Rewrites the raw user query into an optimized query for dense vector
         and BM25 keyword search. Incorporates grader feedback if on a retry loop.
+        Enforces prompt injection guardrails and records stage telemetry.
         """
-        question = state["question"]
+        t0 = time.perf_counter()
+        raw_question = state["question"]
         retry_count = state.get("retry_count", 0)
         grade_reason = state.get("grade_reason", "")
         trace = list(state.get("trace", []))
         trace.append(f"query_rewriter (attempt {retry_count + 1})")
+        security_events = list(state.get("security_events", []))
+        stage_telemetry = list(state.get("stage_telemetry", []))
+
+        ToolPermissionPolicy.check_permission("query_rewriter")
+        q_scan = scan_prompt_injection(raw_question, target="user_query")
+        question = q_scan.sanitized_text or raw_question
+        if q_scan.threats_found:
+            security_events.append(q_scan.details)
 
         logger.info(f"Executing Query Rewriter (attempt {retry_count + 1}) for: '{question}'")
 
         rewriter_llm = self._rewriter_llm or self._llm
+        model_name = "deterministic-offline"
+        p_tok, c_tok = 0, 0
+        status = "ok"
+        err_msg = None
+
         if rewriter_llm is not None:
+            model_name = getattr(rewriter_llm, "model_name", None) or getattr(rewriter_llm, "model", "llm")
             try:
                 from langchain_core.messages import SystemMessage, HumanMessage
                 feedback_prompt = ""
                 if retry_count > 0 and grade_reason:
                     feedback_prompt = f"\nPrevious retrieval attempt failed because: {grade_reason}. Please reformulate with alternate domain keywords or broader synonyms."
 
+                prompt_body = f"Original Query: {question}{feedback_prompt}\nOptimized Search Query:"
                 messages = [
                     SystemMessage(content=REWRITER_SYSTEM_PROMPT),
-                    HumanMessage(content=f"Original Query: {question}{feedback_prompt}\nOptimized Search Query:"),
+                    HumanMessage(content=prompt_body),
                 ]
                 response = rewriter_llm.invoke(messages)
                 rewritten = response.content.strip().replace('"', "")
+                p_tok, c_tok = extract_token_usage(response, REWRITER_SYSTEM_PROMPT + prompt_body, rewritten)
             except Exception as e:
                 logger.error(f"Error in LLM query rewrite: {e}. Using rule-based rewrite.")
                 rewritten = self._rule_based_rewrite(question, retry_count)
+                status = "fallback"
+                err_msg = str(e)
         else:
             rewritten = self._rule_based_rewrite(question, retry_count)
 
+        latency_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+        stage_telemetry.append({
+            "stage": "query_rewriter",
+            "model": str(model_name),
+            "latency_ms": latency_ms,
+            "prompt_tokens": p_tok,
+            "completion_tokens": c_tok,
+            "total_tokens": p_tok + c_tok,
+            "estimated_cost_usd": estimate_cost_usd(str(model_name), p_tok, c_tok),
+            "status": status,
+            "error": err_msg,
+        })
+
         logger.info(f"Rewritten Query: '{rewritten}'")
         return {
+            "question": question,
             "rewritten_query": rewritten,
             "retry_count": retry_count + 1,
             "trace": trace,
+            "security_events": security_events,
+            "stage_telemetry": stage_telemetry,
         }
 
     @staticmethod
@@ -197,19 +245,51 @@ class AgentNodes:
     # =========================================================================
     def retriever_node(self, state: AgentState) -> Dict[str, Any]:
         """
-        Executes Phase 2 Hybrid Search (Dense + BM25 -> RRF -> Cross-Encoder).
+        Executes Phase 2 Hybrid Search (Dense + BM25 -> RRF -> Cross-Encoder)
+        with tenant isolation and indirect prompt-injection sanitization.
         """
+        t0 = time.perf_counter()
         query_to_search = state.get("rewritten_query") or state["question"]
+        tenant_id = state.get("tenant_id")
         trace = list(state.get("trace", []))
         trace.append("retriever")
+        security_events = list(state.get("security_events", []))
+        stage_telemetry = list(state.get("stage_telemetry", []))
 
+        ToolPermissionPolicy.check_permission("hybrid_retriever")
         logger.info(f"Executing Hybrid Retriever for query: '{query_to_search}'")
-        retrieved_chunks = self.retriever.retrieve(query=query_to_search, top_k=4)
+
+        if tenant_id:
+            retrieved_chunks = self.retriever.retrieve(query=query_to_search, top_k=4, filter_tenant=tenant_id)
+        else:
+            retrieved_chunks = self.retriever.retrieve(query=query_to_search, top_k=4)
+
+        for chunk in retrieved_chunks:
+            sanitized_content, threats = sanitize_untrusted_context(chunk.content)
+            if threats:
+                chunk.content = sanitized_content
+                security_events.append(f"Neutralized indirect injection in '{chunk.source_file}': {', '.join(threats)}")
+
+        latency_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+        stage_telemetry.append({
+            "stage": "hybrid_retriever",
+            "model": "qdrant+bm25+minilm",
+            "latency_ms": latency_ms,
+            "prompt_tokens": 0,
+            "completion_tokens": 0,
+            "total_tokens": 0,
+            "estimated_cost_usd": 0.0,
+            "status": "ok",
+            "error": None,
+        })
+
         logger.info(f"Retrieved {len(retrieved_chunks)} chunks from Phase 2 hybrid store.")
 
         return {
             "documents": retrieved_chunks,
             "trace": trace,
+            "security_events": security_events,
+            "stage_telemetry": stage_telemetry,
         }
 
     # =========================================================================
@@ -220,19 +300,34 @@ class AgentNodes:
         Grades whether the retrieved chunks actually contain the factual answer.
         Returns is_relevant ('yes'/'no') and grade_reason.
         """
+        t0 = time.perf_counter()
         question = state["question"]
         documents = state.get("documents", [])
         trace = list(state.get("trace", []))
         trace.append("doc_grader")
+        stage_telemetry = list(state.get("stage_telemetry", []))
 
+        ToolPermissionPolicy.check_permission("doc_grader")
         logger.info(f"Grading {len(documents)} retrieved documents against query: '{question}'")
 
         if not documents:
             logger.warning("No documents retrieved; grading as non-relevant.")
+            stage_telemetry.append({
+                "stage": "doc_grader",
+                "model": "deterministic-offline",
+                "latency_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+                "prompt_tokens": 0,
+                "completion_tokens": 0,
+                "total_tokens": 0,
+                "estimated_cost_usd": 0.0,
+                "status": "ok",
+                "error": None,
+            })
             return {
                 "is_relevant": False,
                 "grade_reason": "No documents were retrieved from the local index.",
                 "trace": trace,
+                "stage_telemetry": stage_telemetry,
             }
 
         context_str = "\n\n".join(
@@ -241,36 +336,58 @@ class AgentNodes:
         )
 
         grader_llm = self._grader_llm or self._llm
+        model_name = "deterministic-offline"
+        p_tok, c_tok = 0, 0
+        status = "ok"
+        err_msg = None
+
         if grader_llm is not None:
+            model_name = getattr(grader_llm, "model_name", None) or getattr(grader_llm, "model", "llm")
             try:
                 from langchain_core.messages import SystemMessage, HumanMessage
+                prompt_body = (
+                    f"User Question: {question}\n\n"
+                    f"Retrieved Documents:\n{context_str}\n\n"
+                    "Assess relevance. Reply in format:\n"
+                    "BINARY_SCORE: <yes/no>\n"
+                    "REASONING: <explanation>"
+                )
                 messages = [
                     SystemMessage(content=GRADER_SYSTEM_PROMPT),
-                    HumanMessage(
-                        content=(
-                            f"User Question: {question}\n\n"
-                            f"Retrieved Documents:\n{context_str}\n\n"
-                            "Assess relevance. Reply in format:\n"
-                            "BINARY_SCORE: <yes/no>\n"
-                            "REASONING: <explanation>"
-                        )
-                    ),
+                    HumanMessage(content=prompt_body),
                 ]
-                response = grader_llm.invoke(messages).content.strip()
+                raw_resp = grader_llm.invoke(messages)
+                response = raw_resp.content.strip()
+                p_tok, c_tok = extract_token_usage(raw_resp, GRADER_SYSTEM_PROMPT + prompt_body, response)
                 score_match = re.search(r"BINARY_SCORE:\s*(yes|no)", response, re.IGNORECASE)
                 is_relevant = (score_match.group(1).lower() == "yes") if score_match else ("yes" in response.lower()[:30])
                 reasoning = response
             except Exception as e:
                 logger.error(f"Error in LLM document grading: {e}. Using deterministic grader.")
                 is_relevant, reasoning = self._deterministic_grade(question, documents)
+                status = "fallback"
+                err_msg = str(e)
         else:
             is_relevant, reasoning = self._deterministic_grade(question, documents)
+
+        stage_telemetry.append({
+            "stage": "doc_grader",
+            "model": str(model_name),
+            "latency_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+            "prompt_tokens": p_tok,
+            "completion_tokens": c_tok,
+            "total_tokens": p_tok + c_tok,
+            "estimated_cost_usd": estimate_cost_usd(str(model_name), p_tok, c_tok),
+            "status": status,
+            "error": err_msg,
+        })
 
         logger.info(f"Document Grader Verdict: is_relevant={is_relevant} | Reason: {reasoning[:120]}...")
         return {
             "is_relevant": is_relevant,
             "grade_reason": reasoning,
             "trace": trace,
+            "stage_telemetry": stage_telemetry,
         }
 
     DOMAIN_SYNONYMS = {
@@ -427,42 +544,53 @@ class AgentNodes:
         """
         Generates the final answer strictly enforcing the required citation syntax:
         [Source: FileName, Page X, Type: Table/Text]
-        Applies ContextCompressor to prune irrelevant sentences before prompt injection.
+        Applies ContextCompressor, records LLM observability telemetry, and runs
+        ClaimVerifier to produce claim-level evidence mapping.
         """
+        t0 = time.perf_counter()
         question = state["question"]
         documents = state.get("documents", [])
         web_docs = state.get("web_documents", [])
         web_needed = state.get("web_search_needed", False)
         trace = list(state.get("trace", []))
         trace.append("generator")
+        stage_telemetry = list(state.get("stage_telemetry", []))
 
+        ToolPermissionPolicy.check_permission("generator")
         logger.info(f"Generating cited response for question: '{question}'")
 
         # Apply ContextCompressor on retrieved documents
         compressor = ContextCompressor()
         compressed_docs = compressor.compress_all(question, documents) if not web_needed else []
 
-        # Format context for generator
+        # Format context for generator (sanitized)
         context_blocks = []
         if not web_needed and compressed_docs:
             for c_doc in compressed_docs:
                 c_type = c_doc.modality_type.capitalize()
                 tag = f"[Source: {c_doc.source_file}, Page {c_doc.page_number}, Type: {c_type}]"
-                context_blocks.append(f"Passage ({tag}):\n{c_doc.compressed_content}")
+                safe_text, _ = sanitize_untrusted_context(c_doc.compressed_content)
+                context_blocks.append(f"Passage ({tag}):\n{safe_text}")
 
         for w_doc in web_docs:
             tag = f"[Source: {w_doc['source']}, Page {w_doc['page']}, Type: {w_doc['type']}]"
-            context_blocks.append(f"Web Passage ({tag}):\n{w_doc['content']}")
+            safe_w, _ = sanitize_untrusted_context(str(w_doc["content"]))
+            context_blocks.append(f"Web Passage ({tag}):\n{safe_w}")
 
         full_context = "\n\n".join(context_blocks)
 
         gen_llm = self._generator_llm or self._llm
         citations = []
+        model_name = "deterministic-offline"
+        p_tok, c_tok = 0, 0
+        status = "ok"
+        err_msg = None
+
         # Detect Groq backend — Groq rejects Pydantic structured output schemas
         # with Optional[Dict] (anyOf without additionalProperties:false).
-        # For Groq we use plain text generation + citation extraction instead.
         _is_groq = False
         if gen_llm is not None:
+            model_name = getattr(gen_llm, "model_name", None) or getattr(gen_llm, "model", "llm")
             _base_url = getattr(gen_llm, "openai_api_base", "") or ""
             if not _base_url:
                 _client = getattr(gen_llm, "client", None)
@@ -473,19 +601,16 @@ class AgentNodes:
         if gen_llm is not None:
             try:
                 from langchain_core.messages import SystemMessage, HumanMessage
+                prompt_body = (
+                    f"User Question: {question}\n\n"
+                    f"Context Passages with Citations:\n{full_context}\n\n"
+                    "Answer the question factually based ONLY on the provided context passages. "
+                    "Strictly cite all claims with their exact source filename, page, and modality type."
+                )
                 messages = [
                     SystemMessage(content=GENERATOR_SYSTEM_PROMPT),
-                    HumanMessage(
-                        content=(
-                            f"User Question: {question}\n\n"
-                            f"Context Passages with Citations:\n{full_context}\n\n"
-                            "Answer the question factually based ONLY on the provided context passages. "
-                            "Strictly cite all claims with their exact source filename, page, and modality type."
-                        )
-                    ),
+                    HumanMessage(content=prompt_body),
                 ]
-                # For Groq: skip structured output, use plain text + citation parsing
-                # For OpenAI-native: use Pydantic structured outputs via function calling
                 if _is_groq:
                     logger.info("Groq LPU detected — using plain text generation with citation extraction.")
                     messages[-1] = HumanMessage(
@@ -493,7 +618,9 @@ class AgentNodes:
                         + "\n\nIMPORTANT: Append inline citations using this exact syntax after each claim: "
                         "[Source: <exact_filename>, Page <number>, Type: <Text|Table|Image>]"
                     )
-                    answer = gen_llm.invoke(messages).content.strip()
+                    raw_resp = gen_llm.invoke(messages)
+                    answer = raw_resp.content.strip()
+                    p_tok, c_tok = extract_token_usage(raw_resp, GENERATOR_SYSTEM_PROMPT + prompt_body, answer)
                     citations = self._extract_citations(answer, documents, web_docs)
                 elif hasattr(gen_llm, "with_structured_output"):
                     structured_llm = gen_llm.with_structured_output(GeneratorStructuredOutput)
@@ -508,21 +635,60 @@ class AgentNodes:
                     else:
                         answer = str(structured_res)
                         citations = self._extract_citations(answer, documents, web_docs)
+                    p_tok = estimate_tokens(GENERATOR_SYSTEM_PROMPT + prompt_body)
+                    c_tok = estimate_tokens(answer)
                 else:
-                    answer = gen_llm.invoke(messages).content.strip()
+                    raw_resp = gen_llm.invoke(messages)
+                    answer = raw_resp.content.strip()
+                    p_tok, c_tok = extract_token_usage(raw_resp, GENERATOR_SYSTEM_PROMPT + prompt_body, answer)
                     citations = self._extract_citations(answer, documents, web_docs)
             except Exception as e:
                 logger.error(f"Error in LLM generator: {e}. Using deterministic cited synthesis.")
                 answer = self._deterministic_generate(question, documents, web_docs, web_needed)
                 citations = self._extract_citations(answer, documents, web_docs)
+                status = "fallback"
+                err_msg = str(e)
         else:
             answer = self._deterministic_generate(question, documents, web_docs, web_needed)
             citations = self._extract_citations(answer, documents, web_docs)
 
-        logger.info(f"Generated answer ({len(answer)} chars) with {len(citations)} verified citations.")
+        stage_telemetry.append({
+            "stage": "generator",
+            "model": str(model_name),
+            "latency_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+            "prompt_tokens": p_tok,
+            "completion_tokens": c_tok,
+            "total_tokens": p_tok + c_tok,
+            "estimated_cost_usd": estimate_cost_usd(str(model_name), p_tok, c_tok),
+            "status": status,
+            "error": err_msg,
+        })
+
+        # Claim-Level Citation Verification
+        v_t0 = time.perf_counter()
+        ToolPermissionPolicy.check_permission("claim_verifier")
+        claim_summary = ClaimVerifier.verify_answer(answer=answer, documents=documents, web_docs=web_docs)
+        stage_telemetry.append({
+            "stage": "claim_verifier",
+            "model": "deterministic-verifier",
+            "latency_ms": round((time.perf_counter() - v_t0) * 1000.0, 2),
+            "prompt_tokens": 0,
+            "completion_tokens": 0,
+            "total_tokens": 0,
+            "estimated_cost_usd": 0.0,
+            "status": "ok",
+            "error": None,
+        })
+
+        logger.info(
+            f"Generated answer ({len(answer)} chars) with {len(citations)} verified citations | "
+            f"Claims: {claim_summary.supported_claims}/{claim_summary.total_claims} supported."
+        )
         return {
             "generation": answer,
             "citations": [c.model_dump() for c in citations],
+            "claim_verification": claim_summary.model_dump(),
+            "stage_telemetry": stage_telemetry,
             "trace": trace,
         }
 

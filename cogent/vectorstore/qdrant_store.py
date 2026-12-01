@@ -167,6 +167,7 @@ class QdrantVectorStore:
             point_id = str(uuid.uuid5(uuid.NAMESPACE_DNS, doc.chunk_id))
             bbox_dict = doc.bounding_box.model_dump() if doc.bounding_box else None
 
+            tenant_id = getattr(doc, "tenant_id", None) or doc.metadata.get("tenant_id", "default")
             payload = {
                 "chunk_id": doc.chunk_id,
                 "content": doc.content,
@@ -174,6 +175,7 @@ class QdrantVectorStore:
                 "page_number": doc.page_number,
                 "bounding_box": bbox_dict,
                 "source_file": doc.source_file,
+                "tenant_id": tenant_id,
                 "headers_hierarchy": doc.headers_hierarchy,
                 "metadata": doc.metadata,
             }
@@ -200,6 +202,7 @@ class QdrantVectorStore:
         top_k: int = 20,
         filter_modality: Optional[str] = None,
         filter_source: Optional[str] = None,
+        filter_tenant: Optional[str] = None,
     ) -> List[SearchResultChunk]:
         """Performs dense vector similarity search against Qdrant."""
         from qdrant_client.http.models import Filter, FieldCondition, MatchValue
@@ -212,6 +215,8 @@ class QdrantVectorStore:
             conditions.append(FieldCondition(key="modality_type", match=MatchValue(value=filter_modality)))
         if filter_source:
             conditions.append(FieldCondition(key="source_file", match=MatchValue(value=filter_source)))
+        if filter_tenant:
+            conditions.append(FieldCondition(key="tenant_id", match=MatchValue(value=filter_tenant)))
 
         query_filter = Filter(must=conditions) if conditions else None
 
@@ -248,6 +253,7 @@ class QdrantVectorStore:
                     page_number=payload.get("page_number", 1),
                     bounding_box=bbox,
                     source_file=payload.get("source_file", ""),
+                    tenant_id=payload.get("tenant_id", "default"),
                     headers_hierarchy=payload.get("headers_hierarchy", []),
                     dense_score=round(float(pt.score), 4),
                     rank=idx + 1,
@@ -339,6 +345,7 @@ class QdrantVectorStore:
                         page_number=payload.get("page_number", 1),
                         bounding_box=bbox,
                         source_file=payload.get("source_file", ""),
+                        tenant_id=payload.get("tenant_id", "default"),
                         headers_hierarchy=payload.get("headers_hierarchy", []),
                         metadata=payload.get("metadata", {}),
                     )

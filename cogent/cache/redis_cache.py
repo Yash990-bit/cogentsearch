@@ -105,21 +105,21 @@ class RedisQueryCache:
         self.backend = "memory"
         logger.info("⚡ RedisQueryCache initialized with In-Memory fallback (Zero external dependencies).")
 
-    def _generate_key(self, query: str, namespace: str = "query") -> str:
-        """Produces a deterministic normalized SHA-256 hash key."""
+    def _generate_key(self, query: str, namespace: str = "query", tenant_id: str = "default") -> str:
+        """Produces a deterministic tenant-isolated SHA-256 hash key."""
         normalized = " ".join(query.strip().lower().split())
         query_hash = hashlib.sha256(normalized.encode("utf-8")).hexdigest()
-        return f"{settings.CACHE_NAMESPACE}:{namespace}:{query_hash}"
+        return f"{settings.CACHE_NAMESPACE}:{tenant_id}:{namespace}:{query_hash}"
 
-    def get(self, query: str, namespace: str = "query") -> Optional[Dict[str, Any]]:
+    def get(self, query: str, namespace: str = "query", tenant_id: str = "default") -> Optional[Dict[str, Any]]:
         """
-        Retrieves cached query response.
+        Retrieves cached query response within the caller's tenant namespace.
         Returns None on miss or expiration.
         """
         if not self.enabled or self.backend == "disabled":
             return None
 
-        key = self._generate_key(query, namespace)
+        key = self._generate_key(query, namespace, tenant_id=tenant_id)
         start_time = time.perf_counter()
 
         try:
@@ -156,14 +156,15 @@ class RedisQueryCache:
         value: Dict[str, Any],
         namespace: str = "query",
         ttl_seconds: Optional[int] = None,
+        tenant_id: str = "default",
     ) -> bool:
         """
-        Stores response in cache with TTL.
+        Stores response in cache with TTL under tenant namespace.
         """
         if not self.enabled or self.backend == "disabled":
             return False
 
-        key = self._generate_key(query, namespace)
+        key = self._generate_key(query, namespace, tenant_id=tenant_id)
         ttl = ttl_seconds if ttl_seconds is not None else self.default_ttl
 
         try:

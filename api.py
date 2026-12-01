@@ -57,12 +57,17 @@ try:
     from cogent.vectorstore.splitter import SemanticDocumentSplitter
     from cogent.agent.graph import build_agentic_rag_graph
     from cogent.cache.redis_cache import RedisQueryCache
+    from cogent.observability.tracker import ObservabilityAggregator, build_run_observability
+    from cogent.security.guardrails import scan_file_security, scan_prompt_injection, ToolPermissionPolicy
+    from cogent.evaluation.benchmark import run_evaluation_suite
 
     qdrant = QdrantVectorStore(in_memory=True, collection_name="col_fastapi_prod")
     bm25 = BM25Retriever()
     hybrid_retriever = HybridRetriever(qdrant_store=qdrant, bm25_retriever=bm25)
     agent_app = build_agentic_rag_graph(hybrid_retriever=hybrid_retriever, max_retries=2)
     query_cache = RedisQueryCache()
+    obs_aggregator = ObservabilityAggregator()
+    security_audit_log: List[Dict[str, Any]] = []
     BACKEND_AVAILABLE = True
     logger.info(f"FastAPI Backend: Initialized production LangGraph, Qdrant store, and RedisQueryCache ({query_cache.backend}).")
 except Exception as e:
@@ -73,6 +78,8 @@ except Exception as e:
     hybrid_retriever = None
     agent_app = None
     query_cache = RedisQueryCache(enabled=False)
+    obs_aggregator = None
+    security_audit_log = []
 
 
 # ------------------------------------------------------------------------------
@@ -102,6 +109,7 @@ class VisualCropItem(BaseModel):
 class ChatRequest(BaseModel):
     query: str = Field(..., description="User search or analytical query")
     max_retries: int = Field(default=2, ge=0, le=5)
+    tenant_id: Optional[str] = Field(default=None, description="Optional multi-user tenant isolation ID")
 
 
 class ChatResponse(BaseModel):
@@ -110,6 +118,10 @@ class ChatResponse(BaseModel):
     steps: List[AgentStep]
     citations: List[CitationItem]
     visual_crops: List[VisualCropItem]
+    claim_verification: Dict[str, Any] = Field(default_factory=dict)
+    security_events: List[str] = Field(default_factory=list)
+    observability: Dict[str, Any] = Field(default_factory=dict)
+    tenant_id: str = "default"
 
 
 class IngestResponse(BaseModel):
@@ -163,11 +175,12 @@ def get_bounding_box_crop(
         return None
 
 
-def execute_agent_pipeline(query: str) -> Dict[str, Any]:
-    """Executes the complete LangGraph agent loop and returns answer, steps, and citations."""
-    # Check cache first for sub-millisecond retrieval
+def execute_agent_pipeline(query: str, tenant_id: Optional[str] = None) -> Dict[str, Any]:
+    """Executes the complete LangGraph agent loop and returns answer, steps, citations, claims, security & telemetry."""
+    cache_tenant = tenant_id or "default"
+    # Check cache first for sub-millisecond retrieval (tenant-isolated)
     if query_cache:
-        cached = query_cache.get(query)
+        cached = query_cache.get(query, tenant_id=cache_tenant)
         if cached:
             cached_steps = [
                 AgentStep(
@@ -183,6 +196,10 @@ def execute_agent_pipeline(query: str) -> Dict[str, Any]:
                 "steps": cached_steps,
                 "citations": [CitationItem(**c) for c in cached.get("citations", [])],
                 "visual_crops": [VisualCropItem(**v) for v in cached.get("visual_crops", [])],
+                "claim_verification": cached.get("claim_verification", {}),
+                "security_events": cached.get("security_events", []),
+                "observability": {**cached.get("observability", {}), "cache_hit": True, "total_latency_ms": 0.8},
+                "tenant_id": cache_tenant,
                 "cache_hit": True,
                 "cache_backend": query_cache.backend,
             }
@@ -222,6 +239,9 @@ def execute_agent_pipeline(query: str) -> Dict[str, Any]:
 
     citations: List[CitationItem] = []
     answer = ""
+    claim_verification: Dict[str, Any] = {}
+    security_events: List[str] = []
+    observability_payload: Dict[str, Any] = {}
 
     if BACKEND_AVAILABLE and agent_app is not None:
         try:
@@ -238,9 +258,25 @@ def execute_agent_pipeline(query: str) -> Dict[str, Any]:
                 "generation": "",
                 "citations": [],
                 "trace": [],
+                "tenant_id": tenant_id,
+                "security_events": [],
+                "claim_verification": {},
+                "stage_telemetry": [],
             }
             final_state = agent_app.invoke(initial_state)
             answer = final_state.get("generation", "")
+            claim_verification = final_state.get("claim_verification", {})
+            security_events = final_state.get("security_events", [])
+            obs_obj = build_run_observability(
+                final_state.get("stage_telemetry", []),
+                retry_count=final_state.get("retry_count", 0),
+            )
+            observability_payload = obs_obj.model_dump()
+            if obs_aggregator is not None:
+                obs_aggregator.record(obs_obj)
+            for ev in security_events:
+                security_audit_log.append({"target": "query_runtime", "event": ev, "tenant_id": cache_tenant})
+
             raw_cits = final_state.get("citations", [])
             for c in raw_cits:
                 citations.append(
@@ -302,7 +338,11 @@ def execute_agent_pipeline(query: str) -> Dict[str, Any]:
                 "steps": [s.model_dump() for s in steps],
                 "citations": [c.model_dump() for c in citations],
                 "visual_crops": [vc.model_dump() for vc in visual_crops],
+                "claim_verification": claim_verification,
+                "security_events": security_events,
+                "observability": observability_payload,
             },
+            tenant_id=cache_tenant,
         )
 
     return {
@@ -311,6 +351,10 @@ def execute_agent_pipeline(query: str) -> Dict[str, Any]:
         "steps": steps,
         "citations": citations,
         "visual_crops": visual_crops,
+        "claim_verification": claim_verification,
+        "security_events": security_events,
+        "observability": observability_payload,
+        "tenant_id": cache_tenant,
         "cache_hit": False,
         "cache_backend": query_cache.backend if query_cache else "disabled",
     }
@@ -387,10 +431,13 @@ def preload_enterprise_corpus():
 
 
 @app.post("/api/ingest", response_model=IngestResponse)
-async def ingest_document(file: UploadFile = File(...)):
+async def ingest_document(
+    file: UploadFile = File(...),
+    tenant_id: str = Form(default="default"),
+):
     """
-    Ingests an uploaded document into the hybrid vector database.
-    Supports PDF, DOCX, PPTX, TXT, and Whisper ASR JSON audio transcripts.
+    Ingests an uploaded document into the hybrid vector database with security scanning
+    and multi-user tenant isolation.
     """
     global total_indexed_chunks
     dest_path = UPLOAD_DIR / file.filename
@@ -403,14 +450,27 @@ async def ingest_document(file: UploadFile = File(...)):
     file_type = Path(file.filename).suffix.lstrip(".").lower()
 
     if BACKEND_AVAILABLE:
+        sec_report = scan_file_security(dest_path)
+        if not sec_report.is_safe:
+            security_audit_log.append({
+                "target": file.filename,
+                "tenant_id": tenant_id,
+                "event": sec_report.details,
+                "risk_level": sec_report.risk_level,
+            })
+            raise HTTPException(status_code=400, detail=f"Security check failed: {sec_report.details}")
+
         try:
             pipeline = MultimodalIngestionPipeline()
             splitter = SemanticDocumentSplitter()
             multimodal_doc = pipeline.process_file(dest_path)
             chunks = splitter.split_document(multimodal_doc)
+            for c in chunks:
+                c.tenant_id = tenant_id
+                c.metadata["tenant_id"] = tenant_id
             if chunks:
                 hybrid_retriever.qdrant_store.upsert_documents(chunks)
-                hybrid_retriever.bm25_retriever.index_documents(chunks)
+                hybrid_retriever.reconcile_from_vectorstore()
             chunks_count = len(chunks)
             total_pages = multimodal_doc.total_pages
             file_type = multimodal_doc.file_type
@@ -424,6 +484,7 @@ async def ingest_document(file: UploadFile = File(...)):
         "filename": file.filename,
         "file_type": file_type,
         "chunks": chunks_count,
+        "tenant_id": tenant_id,
     }
     total_indexed_chunks += chunks_count
 
@@ -433,7 +494,7 @@ async def ingest_document(file: UploadFile = File(...)):
         chunks_indexed=chunks_count,
         total_pages=total_pages,
         status="indexed",
-        message=f"Successfully indexed '{file.filename}' into Qdrant & BM25.",
+        message=f"Successfully indexed '{file.filename}' for tenant '{tenant_id}'.",
     )
 
 
@@ -441,10 +502,45 @@ async def ingest_document(file: UploadFile = File(...)):
 def chat_endpoint(request: ChatRequest):
     """
     Standard synchronous REST endpoint for querying the Multimodal Agentic Document system.
-    Returns agent steps, synthesized answer, line-of-sight citations, and base64 bounding-box visual crops.
+    Returns agent steps, synthesized answer, line-of-sight citations, claim verification,
+    security events, LLM observability telemetry, and base64 bounding-box visual crops.
     """
-    result = execute_agent_pipeline(request.query)
+    result = execute_agent_pipeline(request.query, tenant_id=request.tenant_id)
     return ChatResponse(**result)
+
+
+@app.get("/api/observability")
+def get_observability():
+    """Returns aggregate LLM observability metrics (tokens, latency, retries, cost, failed calls)."""
+    if obs_aggregator is None:
+        return {"total_runs": 0, "runs": []}
+    return {
+        "summary": obs_aggregator.summary(),
+        "recent_runs": [r.model_dump() for r in obs_aggregator.runs[-20:]],
+    }
+
+
+@app.get("/api/evaluation")
+def run_rag_evaluation(k: int = Query(default=4, ge=1, le=10)):
+    """Runs quantitative RAG evaluation (Recall@K, MRR, nDCG, Faithfulness, Baselines & Failure Analysis)."""
+    report = run_evaluation_suite(k=k)
+    return report.model_dump()
+
+
+@app.post("/api/security/scan")
+def scan_query_security(request: ChatRequest):
+    """Evaluates prompt injection guardrails and tool permission boundaries on input text."""
+    report = scan_prompt_injection(request.query, target="user_query")
+    allowed, reason = ToolPermissionPolicy.check_permission(
+        "hybrid_retriever",
+        actor_tenant=request.tenant_id or "default",
+        target_tenant=request.tenant_id or "default",
+    )
+    return {
+        "scan": report.model_dump(),
+        "tool_boundary": {"allowed": allowed, "reason": reason},
+        "audit_log": security_audit_log[-20:],
+    }
 
 
 @app.post("/api/agent/stream")

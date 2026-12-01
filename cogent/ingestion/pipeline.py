@@ -22,6 +22,7 @@ from cogent.schemas.document import (
     VisualElementType,
 )
 from cogent.ingestion.parser import UniversalParserFactory, RawParsedDocument
+from cogent.security.guardrails import scan_file_security
 
 
 class MultimodalIngestionPipeline:
@@ -52,6 +53,13 @@ class MultimodalIngestionPipeline:
         """
         path = Path(file_path).resolve()
         logger.info(f"Initiating ingestion pipeline for: {path.name}")
+
+        # Pre-ingestion structural & prompt-injection security scan
+        sec_report = scan_file_security(path)
+        if not sec_report.is_safe:
+            raise DocumentIngestionError(sec_report.details)
+        if sec_report.risk_level == "warning":
+            logger.warning(f"Security scan flagged '{path.name}': {sec_report.details}")
 
         last_exception = None
         for attempt in range(self.max_retries + 1):

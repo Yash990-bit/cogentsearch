@@ -16,6 +16,7 @@ from cogent.vectorstore.qdrant_store import QdrantVectorStore
 from cogent.retrieval.bm25_retriever import BM25Retriever
 from cogent.cache.redis_cache import RedisQueryCache
 from cogent.core.config import settings
+from cogent.observability.tracker import build_run_observability
 import time
 
 
@@ -34,6 +35,10 @@ class AgenticResponse(BaseModel):
     cache_hit: bool = False
     cache_backend: Optional[str] = None
     cache_latency_ms: Optional[float] = None
+    tenant_id: str = "default"
+    security_events: List[str] = Field(default_factory=list)
+    claim_verification: Dict[str, Any] = Field(default_factory=dict)
+    observability: Dict[str, Any] = Field(default_factory=dict)
 
 
 class AgenticRAG:
@@ -63,15 +68,17 @@ class AgenticRAG:
             max_retries=max_retries,
         )
 
-    def run(self, question: str, use_cache: bool = True) -> AgenticResponse:
+    def run(self, question: str, use_cache: bool = True, tenant_id: Optional[str] = None) -> AgenticResponse:
         """
         Executes the LangGraph loop for a given user question and returns an AgenticResponse.
-        Leverages Redis / In-Memory caching for sub-millisecond retrieval on repeat queries.
+        Leverages Redis / In-Memory caching for sub-millisecond retrieval on repeat queries
+        with optional multi-user tenant isolation.
         """
+        cache_tenant = tenant_id or "default"
         # Check cache hit first
         if use_cache and self.cache:
             start_t = time.perf_counter()
-            cached = self.cache.get(question)
+            cached = self.cache.get(question, tenant_id=cache_tenant)
             if cached:
                 cached["cache_hit"] = True
                 cached["cache_backend"] = self.cache.backend
@@ -92,12 +99,20 @@ class AgenticRAG:
             "generation": "",
             "citations": [],
             "trace": [],
+            "tenant_id": tenant_id,
+            "security_events": [],
+            "claim_verification": {},
+            "stage_telemetry": [],
         }
 
         logger.info(f"Invoking AgenticRAG LangGraph loop for question: '{question}'")
         final_state: AgentState = self.app.invoke(initial_state)
 
         citations = [CitationItem(**c) for c in final_state.get("citations", [])]
+        obs = build_run_observability(
+            final_state.get("stage_telemetry", []),
+            retry_count=final_state.get("retry_count", 0),
+        )
 
         response = AgenticResponse(
             question=final_state["question"],
@@ -111,10 +126,14 @@ class AgenticRAG:
             trace=final_state.get("trace", []),
             cache_hit=False,
             cache_backend=self.cache.backend if self.cache else None,
+            tenant_id=cache_tenant,
+            security_events=final_state.get("security_events", []),
+            claim_verification=final_state.get("claim_verification", {}),
+            observability=obs.model_dump(),
         )
 
         if use_cache and self.cache:
-            self.cache.set(question, response.model_dump())
+            self.cache.set(question, response.model_dump(), tenant_id=cache_tenant)
 
         return response
 

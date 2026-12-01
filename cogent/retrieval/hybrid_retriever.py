@@ -70,6 +70,7 @@ class HybridRetriever:
         top_k: int = 4,
         filter_modality: Optional[str] = None,
         filter_source: Optional[str] = None,
+        filter_tenant: Optional[str] = None,
     ) -> List[SearchResultChunk]:
         """
         Public standard retrieval interface for CogentSearch.
@@ -80,6 +81,7 @@ class HybridRetriever:
             final_top_k=top_k,
             filter_modality=filter_modality,
             filter_source=filter_source,
+            filter_tenant=filter_tenant,
         )
 
     def search(
@@ -91,6 +93,7 @@ class HybridRetriever:
         final_top_k: int = 4,
         filter_modality: Optional[str] = None,
         filter_source: Optional[str] = None,
+        filter_tenant: Optional[str] = None,
     ) -> List[SearchResultChunk]:
         """
         Executes the full hybrid retrieval pipeline:
@@ -111,6 +114,7 @@ class HybridRetriever:
             top_k=top_k_dense,
             filter_modality=filter_modality,
             filter_source=filter_source,
+            filter_tenant=filter_tenant,
         )
 
         # 2. BM25 Keyword Retrieval
@@ -119,6 +123,7 @@ class HybridRetriever:
             top_k=top_k_bm25,
             filter_modality=filter_modality,
             filter_source=filter_source,
+            filter_tenant=filter_tenant,
         )
 
         # 3. Reciprocal Rank Fusion (RRF)
