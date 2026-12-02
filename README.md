@@ -1,11 +1,14 @@
 # CogentSearch: Enterprise Multimodal Agentic Document Search & Intelligence Platform
 
 [![Python 3.12](https://img.shields.io/badge/python-3.12-blue.svg)](https://www.python.org/downloads/)
+[![Live Demo](https://img.shields.io/badge/Live_Demo-Streamlit_Cloud-FF4B4B.svg)](https://cogentsearch.streamlit.app/)
 [![Architecture](https://img.shields.io/badge/architecture-Agentic_LangGraph_RAG-orange.svg)](https://langchain-ai.github.io/langgraph/)
-[![Tests](https://img.shields.io/badge/tests-70%2F70%20passed%20(100%25)-brightgreen.svg)](#-testing--verification)
+[![Tests](https://img.shields.io/badge/tests-78%2F78%20passed%20(100%25)-brightgreen.svg)](#-testing--verification)
 [![RAGAS Faithfulness](https://img.shields.io/badge/RAGAS_Faithfulness-1.0%20(100%25)-success.svg)](#-ragas-automated-evaluation-benchmarks)
 [![Zero API Key Required](https://img.shields.io/badge/API_Keys-Zero_Required_(Offline_First)-blueviolet.svg)](#-zero-api-key-offline-first-architecture)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
+
+**Live App:** [https://cogentsearch.streamlit.app/](https://cogentsearch.streamlit.app/)
 
 **CogentSearch** is an enterprise-grade, multimodal agentic document intelligence system built from scratch in Python. It solves the critical bottleneck of enterprise document discovery: **reasoning and retrieving grounded facts trapped in complex tables, trend charts, architectural diagrams, multi-page slide decks, Word reports, and Whisper ASR audio transcripts** with strict pixel-level line-of-sight visual citations and zero hallucinations.
 
